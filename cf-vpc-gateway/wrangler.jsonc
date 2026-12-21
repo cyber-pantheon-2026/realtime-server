@@ -1,0 +1,20 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "cyber-pantheon-realtime",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-17",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vpc_services": [
+    {
+      "binding": "REALTIME_VM",
+      "service_id": "01a297d8-8ddf-7c93-9de7-b749901c23f6",
+      "remote": true
+    }
+  ]
+}
