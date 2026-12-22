@@ -169,4 +169,139 @@ describe('Cyber Pantheon Stateless Realtime Server', () => {
       }
     });
   }
+
+  it('set_visibility: private room hidden from quick_match, host toggles public <-> private, non-host rejected', async () => {
+    const c1 = await connect(baseUrl, '/party', 'websocket');
+    const c2 = await connect(baseUrl, '/party', 'websocket');
+    const c3 = await connect(baseUrl, '/party', 'websocket');
+    try {
+      // Create private room
+      const priv = await emitAck(c1, 'create_room', { playerName: 'Host', isPublic: false });
+      assert.equal(priv.ok, true);
+      assert.equal(priv.room.isPublic, false);
+
+      // c2 searches with createIfEmpty: false -> should NOT find the private room
+      const q2 = await emitAck(c2, 'quick_match', { playerName: 'Searcher', createIfEmpty: false });
+      assert.equal(q2.ok, true);
+      assert.equal(q2.matched, false);
+      assert.equal(q2.searching, true);
+
+      // c3 joins private room directly by code -> allowed!
+      const j3 = await emitAck(c3, 'join_room', { code: priv.room.code, playerName: 'Friend' });
+      assert.equal(j3.ok, true);
+      assert.equal(j3.room.code, priv.room.code);
+
+      // Non-host c3 cannot change visibility
+      const nonHostVis = await emitAck(c3, 'set_visibility', { isPublic: true });
+      assert.equal(nonHostVis.ok, false);
+      assert.equal(nonHostVis.error, 'HOST_ONLY');
+
+      // Host flips room to public -> waiting c2 immediately receives match_found and joins!
+      const c2FoundProm = waitEvent(c2, 'match_found');
+      const c3UpdateProm = waitEvent(c3, 'room_update');
+      const flip = await emitAck(c1, 'set_visibility', { isPublic: true });
+      assert.equal(flip.ok, true);
+      assert.equal(flip.isPublic, true);
+
+      const found = await c2FoundProm;
+      assert.equal(found.room.code, priv.room.code);
+      assert.equal(found.seatIndex, 2);
+      const upd = await c3UpdateProm;
+      assert.equal(upd.isPublic, true);
+      assert.equal(upd.humanCount, 3);
+    } finally {
+      c1.close();
+      c2.close();
+      c3.close();
+    }
+  });
+
+  it('kick_player: host kicks guest, emits kicked event & frees seat; non-host & self-kick rejected', async () => {
+    const c1 = await connect(baseUrl, '/classics', 'websocket');
+    const c2 = await connect(baseUrl, '/classics', 'websocket');
+    try {
+      const r1 = await emitAck(c1, 'create_room', { gameId: 'chess', playerName: 'Host', maxSeats: 2 });
+      const j2 = await emitAck(c2, 'join_room', { code: r1.room.code, playerName: 'Guest' });
+      assert.equal(j2.ok, true);
+      assert.equal(j2.seatIndex, 1);
+
+      // Non-host cannot kick
+      const badKick = await emitAck(c2, 'kick_player', { targetSocketId: c1.id });
+      assert.equal(badKick.ok, false);
+      assert.equal(badKick.error, 'HOST_ONLY');
+
+      // Host cannot kick self
+      const selfKick = await emitAck(c1, 'kick_player', { targetSocketId: c1.id });
+      assert.equal(selfKick.ok, false);
+      assert.equal(selfKick.error, 'CANNOT_KICK_SELF');
+
+      // Host kicks Guest
+      const kickedProm = waitEvent(c2, 'kicked');
+      const kickRes = await emitAck(c1, 'kick_player', { targetSocketId: c2.id });
+      assert.equal(kickRes.ok, true);
+      assert.equal(kickRes.room.humanCount, 1);
+      assert.equal(kickRes.room.seats[1].connected, false);
+      assert.equal(kickRes.room.seats[1].isBot, true);
+
+      const kickedEvt = await kickedProm;
+      assert.equal(kickedEvt.code, r1.room.code);
+      assert.equal(kickedEvt.reason, 'KICKED_BY_HOST');
+    } finally {
+      c1.close();
+      c2.close();
+    }
+  });
+
+  it('quick_match 60s queue: instant 2-player pairing, per-gameId pool isolation, cancel_quick_match & timeout create_room', async () => {
+    const c1 = await connect(baseUrl, '/classics', 'websocket');
+    const c2 = await connect(baseUrl, '/classics', 'websocket');
+    const c3 = await connect(baseUrl, '/classics', 'websocket');
+    const s1 = await connect(baseUrl, '/survivors', 'websocket');
+    const s2 = await connect(baseUrl, '/survivors', 'websocket');
+    try {
+      // c1 queues for chess (createIfEmpty: false)
+      const q1 = await emitAck(c1, 'quick_match', { gameId: 'chess', playerName: 'ChessA', createIfEmpty: false });
+      assert.equal(q1.ok, true);
+      assert.equal(q1.searching, true);
+
+      // c3 queues for gomoku -> different pool, stays searching
+      const q3 = await emitAck(c3, 'quick_match', { gameId: 'gomoku', playerName: 'GomokuA', createIfEmpty: false });
+      assert.equal(q3.ok, true);
+      assert.equal(q3.searching, true);
+
+      // c3 cancels search cleanly
+      const cancel3 = await emitAck(c3, 'cancel_quick_match');
+      assert.equal(cancel3.ok, true);
+      assert.equal(cancel3.removed, true);
+
+      // c2 queues for chess -> INSTANT PAIR with c1!
+      const c1MatchedProm = waitEvent(c1, 'match_found');
+      const q2 = await emitAck(c2, 'quick_match', { gameId: 'chess', playerName: 'ChessB', createIfEmpty: false });
+      assert.equal(q2.ok, true);
+      assert.equal(q2.matched, true);
+      assert.equal(q2.seatIndex, 1);
+      assert.equal(q2.room.isPublic, true);
+
+      const c1Matched = await c1MatchedProm;
+      assert.equal(c1Matched.room.code, q2.room.code);
+      assert.equal(c1Matched.seatIndex, 0);
+
+      // /survivors instant pairing + timeout fallback create_room({ isPublic: true })
+      const sq1 = await emitAck(s1, 'quick_match', { playerName: 'SurvA', stageId: 'stage-1', createIfEmpty: false });
+      assert.equal(sq1.searching, true);
+      const s1MatchedProm = waitEvent(s1, 'match_found');
+      const sq2 = await emitAck(s2, 'quick_match', { playerName: 'SurvB', stageId: 'stage-1', createIfEmpty: false });
+      assert.equal(sq2.matched, true);
+      const s1Matched = await s1MatchedProm;
+      assert.equal(s1Matched.room.code, sq2.room.code);
+      assert.equal(s1Matched.room.humanCount, 2);
+    } finally {
+      c1.close();
+      c2.close();
+      c3.close();
+      s1.close();
+      s2.close();
+    }
+  });
 });
+

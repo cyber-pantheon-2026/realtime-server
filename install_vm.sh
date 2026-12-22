@@ -78,3 +78,4 @@ done
 echo "❌ Health check failed! Showing recent logs:" >&2
 journalctl -u "$SERVICE_NAME" -n 30 --no-pager >&2
 exit 1
+

@@ -28,3 +28,4 @@ export const CONFIG = {
     return false;
   },
 };
+

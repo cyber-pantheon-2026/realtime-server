@@ -24,9 +24,74 @@ export function normalizeCode(raw) {
 }
 
 /**
+ * Lightweight in-memory quick-match waiting queue (per namespace, partitioned by poolKey).
+ * Enables instant 2-player pairing when two players search simultaneously,
+ * plus instant pull-in when another player opens or flips a room to public.
+ */
+export class QuickMatchQueue {
+  constructor() {
+    this.pools = new Map(); // poolKey -> Array<entry>
+    this.socketToPool = new Map(); // socketId -> poolKey
+  }
+
+  get size() {
+    return this.socketToPool.size;
+  }
+
+  enqueue(poolKey, entry) {
+    this.remove(entry.socketId);
+    const key = String(poolKey || 'default');
+    if (!this.pools.has(key)) this.pools.set(key, []);
+    this.pools.get(key).push({ ...entry, poolKey: key, enqueuedAt: Date.now() });
+    this.socketToPool.set(entry.socketId, key);
+  }
+
+  remove(socketId) {
+    const key = this.socketToPool.get(socketId);
+    if (!key) return false;
+    this.socketToPool.delete(socketId);
+    const list = this.pools.get(key);
+    if (!list) return false;
+    const next = list.filter((e) => e.socketId !== socketId);
+    if (next.length === 0) this.pools.delete(key);
+    else this.pools.set(key, next);
+    return true;
+  }
+
+  popPartner(poolKey, excludeSocketId, isAlive = () => true) {
+    const key = String(poolKey || 'default');
+    const list = this.pools.get(key);
+    if (!list || list.length === 0) return null;
+
+    while (list.length > 0) {
+      const idx = list.findIndex((e) => e.socketId !== excludeSocketId);
+      if (idx === -1) return null;
+      const [candidate] = list.splice(idx, 1);
+      this.socketToPool.delete(candidate.socketId);
+      if (list.length === 0) this.pools.delete(key);
+      if (isAlive(candidate.socketId)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  popForOpenRoom(poolKey, maxCount, isAlive = () => true) {
+    const popped = [];
+    const limit = Math.max(0, Number(maxCount) || 0);
+    while (popped.length < limit) {
+      const next = this.popPartner(poolKey, null, isAlive);
+      if (!next) break;
+      popped.push(next);
+    }
+    return popped;
+  }
+}
+
+/**
  * Stateless in-memory room store for a single Socket.IO namespace.
- * Supports 4-6 char room codes, quick_match, fixed seats with AI bot fill,
- * host migration, disconnect grace window, and idle TTL garbage collection.
+ * Supports 4-6 char room codes, public/private visibility, host kick, quick_match,
+ * fixed seats with AI bot fill, host migration, disconnect grace window, and idle TTL GC.
  */
 export class RoomStore {
   constructor(namespaceName, opts = {}) {
@@ -115,7 +180,7 @@ export class RoomStore {
 
   findOpenPublicRoom({ gameId = null } = {}) {
     for (const room of this.rooms.values()) {
-      if (!room.isPublic || room.status !== 'lobby') continue;
+      if (!room.isPublic || (room.status !== 'lobby' && room.status !== 'waiting')) continue;
       if (gameId && room.gameId !== gameId) continue;
       if (room.seats.some((s) => !s.connected)) return room;
     }
@@ -148,6 +213,41 @@ export class RoomStore {
     });
     this.socketToRoom.set(socketId, code);
     return { room, seat };
+  }
+
+  setVisibility(hostSocketId, isPublic) {
+    const room = this.getRoomBySocket(hostSocketId);
+    if (!room) throw new Error('NOT_IN_ROOM');
+    if (room.hostId !== hostSocketId) throw new Error('HOST_ONLY');
+    if (room.status !== 'lobby' && room.status !== 'waiting') {
+      throw new Error('ROOM_ALREADY_STARTED');
+    }
+    room.isPublic = Boolean(isPublic);
+    room.updatedAt = Date.now();
+    return room;
+  }
+
+  kickPlayer(hostSocketId, { targetSocketId = null, seatIndex = null } = {}) {
+    const room = this.getRoomBySocket(hostSocketId);
+    if (!room) throw new Error('NOT_IN_ROOM');
+    if (room.hostId !== hostSocketId) throw new Error('HOST_ONLY');
+
+    let seat = null;
+    if (targetSocketId) {
+      seat = room.seats.find((s) => s.socketId === targetSocketId);
+    } else if (typeof seatIndex === 'number' && seatIndex >= 0 && seatIndex < room.seats.length) {
+      seat = room.seats[seatIndex];
+    }
+
+    if (!seat || !seat.socketId) throw new Error('PLAYER_NOT_FOUND');
+    if (seat.socketId === hostSocketId) throw new Error('CANNOT_KICK_SELF');
+
+    const kickedSocketId = seat.socketId;
+    const kickedSeatIndex = seat.seatIndex;
+    this.socketToRoom.delete(kickedSocketId);
+    this._vacateSeat(room, seat);
+    room.updatedAt = Date.now();
+    return { room, kickedSocketId, kickedSeatIndex };
   }
 
   getRoomBySocket(socketId) {
@@ -193,7 +293,6 @@ export class RoomStore {
   sweepExpired(now = Date.now()) {
     let removed = 0;
     for (const [code, room] of this.rooms.entries()) {
-      // Finalize expired disconnected seats
       for (const seat of room.seats) {
         if (!seat.connected && seat.disconnectedAt && now - seat.disconnectedAt >= CONFIG.disconnectGraceMs) {
           this._vacateSeat(room, seat);
